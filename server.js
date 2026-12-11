@@ -11349,20 +11349,38 @@ app.delete("/delivery-teams/:id", ...requirePerm(PERMS.DELIVERY_ASSIGN_VEHICLE),
     // A foreign team id is "not found" — there is no cross-company cascade (every write below is also company-scoped).
     const cid = companyScope.requireActiveCompany(getActiveCompanyId(req), res); if (!cid) return;
     if (!(await companyScope.ownedRow(supabase, "delivery_teams", req.params.id, cid))) return res.status(404).json({ error: "Team not found" });
-    const { data: scheds } = await supabase.from("delivery_schedules")
+    const { data: scheds, error: schedErr } = await supabase.from("delivery_schedules")
       .select("id, status, delivery_order_id").eq("team_id", req.params.id).eq("company_id", cid);
+    if (schedErr) throw schedErr;
+    // Service jobs can be put on a team too (service_legs / service_trips
+    // .team_id — PATCH /service-legs/:id). The board's "N stops" counts only
+    // delivery schedules, so an "empty" team could still hold service jobs —
+    // which made the team delete fail at the database with nothing shown.
+    // Their team was already checked to be this company's (ownedRow above).
+    const [{ data: legs, error: legErr }, { data: trips, error: tripErr }] = await Promise.all([
+      supabase.from("service_legs").select("id, status").eq("team_id", req.params.id),
+      supabase.from("service_trips").select("id, status").eq("team_id", req.params.id),
+    ]);
+    if (legErr) throw legErr;
+    if (tripErr) throw tripErr;
+    const serviceJobs = [...(legs || []).map(l => ({ ...l, table: "service_legs" })), ...(trips || []).map(t => ({ ...t, table: "service_trips" }))];
+    const serviceDone = serviceJobs.filter(j => ["completed", "done", "delivered"].includes(String(j.status || "").toLowerCase()));
+    const serviceOpen = serviceJobs.filter(j => !serviceDone.includes(j));
     const assigned = scheds || [];
     const locked = assigned.filter(s => isLockedScheduleStatus(s.status));
-    if (locked.length > 0) {
+    if (locked.length > 0 || serviceDone.length > 0) {
+      const parts = [locked.length ? `${locked.length} delivery(s) already out for delivery or delivered` : null, serviceDone.length ? `${serviceDone.length} completed service job(s)` : null].filter(Boolean);
       return res.status(409).json({
-        error: `This team has ${locked.length} delivery(s) already out for delivery or delivered — it can't be deleted. Complete or reassign them first.`,
-        locked_count: locked.length, assigned_count: assigned.length,
+        error: `This team has ${parts.join(" and ")} — it can't be deleted. Complete or reassign them first.`,
+        locked_count: locked.length + serviceDone.length, assigned_count: assigned.length + serviceOpen.length,
       });
     }
-    if (assigned.length > 0 && !force) {
+    const assignedCount = assigned.length + serviceOpen.length;
+    if (assignedCount > 0 && !force) {
+      const parts = [assigned.length ? `${assigned.length} assigned order(s)` : null, serviceOpen.length ? `${serviceOpen.length} service job(s)` : null].filter(Boolean);
       return res.status(409).json({
-        error: `This team still has ${assigned.length} assigned order(s). Unassign or move them first, or confirm to unassign them all.`,
-        assigned_count: assigned.length, requires_confirmation: true,
+        error: `This team still has ${parts.join(" and ")}. Unassign or move them first, or confirm to unassign them all.`,
+        assigned_count: assignedCount, requires_confirmation: true,
       });
     }
     // Confirmed (or empty): unassign cleanly. Reset any DO-linked schedule's DO
@@ -11372,9 +11390,26 @@ app.delete("/delivery-teams/:id", ...requirePerm(PERMS.DELIVERY_ASSIGN_VEHICLE),
       await supabase.from("delivery_orders").update({ status: "draft" })
         .eq("id", doId).eq("company_id", cid).not("status", "in", '("out_for_delivery","arrived","delivered","cancelled")');
     }
-    await supabase.from("delivery_schedules").delete().eq("team_id", req.params.id).eq("company_id", cid);
-    await supabase.from("delivery_teams").delete().eq("id", req.params.id).eq("company_id", cid);
-    res.json({ ok: true, unassigned: assigned.length });
+    // Open service jobs go back to "no team" (they keep their date and status).
+    for (const tbl of ["service_legs", "service_trips"]) {
+      const ids = serviceOpen.filter(j => j.table === tbl).map(j => j.id);
+      if (!ids.length) continue;
+      const { error: uErr } = await supabase.from(tbl).update({ team_id: null }).in("id", ids).eq("team_id", req.params.id);
+      if (uErr) throw uErr;
+    }
+    const { error: delSchedErr } = await supabase.from("delivery_schedules").delete().eq("team_id", req.params.id).eq("company_id", cid);
+    if (delSchedErr) throw delSchedErr;
+    // A failed delete must never read as success (it used to: the team simply
+    // stayed on the board with no message). A row still pointing at the team
+    // comes back as a clear 409 naming what holds it.
+    const { error: delTeamErr } = await supabase.from("delivery_teams").delete().eq("id", req.params.id).eq("company_id", cid);
+    if (delTeamErr) {
+      if (delTeamErr.code === "23503") {
+        return res.status(409).json({ error: `This team can't be deleted — other records still point to it (${delTeamErr.details || delTeamErr.message}).`, code: "team_still_referenced" });
+      }
+      throw delTeamErr;
+    }
+    res.json({ ok: true, unassigned: assignedCount });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
