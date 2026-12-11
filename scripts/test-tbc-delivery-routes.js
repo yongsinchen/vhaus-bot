@@ -17,7 +17,9 @@ let pass = 0, fail = 0;
 const assert = (n, c, d) => { if (c) { out(`  ✅ ${n}`); pass++; } else { out(`  ❌ ${n}${d ? " — " + d : ""}`); fail++; } };
 
 const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-const D1 = "2026-11-20", D2 = "2026-12-04";
+// Always in the future (a past delivery date is refused) — fixed dates went stale on 2026-11-21.
+const plusDays = n => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+const D1 = plusDays(30), D2 = plusDays(44);
 const prof = (i, company, role, extra = {}) => ({ id: i, role, company_id: company, name: i, salesman_name: "M", is_active: true, ...extra });
 
 (async () => {
