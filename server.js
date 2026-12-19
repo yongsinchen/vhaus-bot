@@ -12937,41 +12937,46 @@ app.get("/delivery-orders", ...requirePerm(PERMS.DELIVERY_ORDER_VIEW), async (re
       sales_order_id = soRow?.id || null;
       if (!sales_order_id) return res.json({ delivery_orders: [] });
     }
-    // active=1: every NON-terminal DO (draft/scheduled/out_for_delivery/arrived/
-    // failed/TBC), so the Delivery Orders tab never drops an active DO that
-    // falls outside the newest-500-by-created_at window — the confirmed cause
-    // of a future-scheduled but older-created DO (e.g. DO2608-0016) showing on
-    // the schedule board yet missing from the flat list. The non-terminal set
-    // is small, so a higher cap stays well within row limits.
-    let q = supabase.from("delivery_orders")
-      .select(SELECTS.DELIVERY_ORDER_LIST_SELECT)
-      .eq("company_id", companyId)
-      .order("created_at", { ascending: false })
-      .limit(activeOnly ? 1000 : 500);
-    if (activeOnly) q = q.not("status", "in", "(completed,cancelled)");
-    if (status) {
-      const list = String(status).split(",").map(s => s.trim()).filter(Boolean);
-      q = list.length > 1 ? q.in("status", list) : q.eq("status", list[0]);
-    }
-    if (sales_order_id) q = q.eq("sales_order_id", sales_order_id);
-    const { data, error } = await q;
+    // active=1: EVERY non-terminal DO (draft/scheduled/out_for_delivery/
+    // arrived/failed/TBC) — the schedule board and the Delivery Orders tab
+    // read this to build each date's Unassigned pool. It used to be capped at
+    // the newest 1,000 by created_at (and PostgREST returns at most 1,000 rows
+    // per request anyway), so once a company had more than 1,000 open DOs the
+    // OLDEST ones silently vanished — e.g. DO2609-0009 (Sept, rescheduled to
+    // 21 Dec) missing from 21 Dec's Unassigned list. Now read in pages of
+    // 1,000 until done. Other lists keep the newest-500 window.
+    const PAGE = 1000;
+    const build = (sel) => {
+      let q = supabase.from("delivery_orders").select(sel)
+        .eq("company_id", companyId)
+        .order("created_at", { ascending: false }).order("id", { ascending: true });
+      if (activeOnly) q = q.not("status", "in", "(completed,cancelled)");
+      if (status) {
+        const list = String(status).split(",").map(s => s.trim()).filter(Boolean);
+        q = list.length > 1 ? q.in("status", list) : q.eq("status", list[0]);
+      }
+      if (sales_order_id) q = q.eq("sales_order_id", sales_order_id);
+      return q;
+    };
+    const readAll = async (sel) => {
+      if (!activeOnly) return build(sel).limit(500);
+      const rows = [];
+      for (let from = 0; ; from += PAGE) {
+        const { data, error } = await build(sel).range(from, from + PAGE - 1);
+        if (error) return { data: null, error };
+        rows.push(...(data || []));
+        if (!data || data.length < PAGE) break;
+      }
+      return { data: rows, error: null };
+    };
+    const { data, error } = await readAll(SELECTS.DELIVERY_ORDER_LIST_SELECT);
     if (error) {
       // Defense-in-depth: DELIVERY_ORDER_LIST_SELECT references
       // delivery_order_items.supplier_name (migration 040) — if that
       // migration hasn't been applied yet in this environment, fall back to
       // "*" instead of 500ing the whole unassigned-DO pool. Mirrors the same
       // fallback GET /delivery-schedules already has.
-      let q2 = supabase.from("delivery_orders")
-        .select("*, delivery_order_items(*), sales_orders(id, order_number, customer_name, customer_contact, customer_address, delivery_date, delivery_time_slot), delivery_schedules(id, status, team_id, scheduled_date, delivery_teams(vehicle_id, driver_id, delivery_vehicles(vehicle_plate), driver:users!delivery_teams_driver_id_fkey(name)))")
-        .eq("company_id", companyId)
-        .order("created_at", { ascending: false })
-        .limit(activeOnly ? 1000 : 500);
-      if (activeOnly) q2 = q2.not("status", "in", "(completed,cancelled)");
-      if (status) {
-        const list = String(status).split(",").map(s => s.trim()).filter(Boolean);
-        q2 = list.length > 1 ? q2.in("status", list) : q2.eq("status", list[0]);
-      }
-      const { data: d2 } = await q2;
+      const { data: d2 } = await readAll("*, delivery_order_items(*), sales_orders(id, order_number, customer_name, customer_contact, customer_address, delivery_date, delivery_time_slot), delivery_schedules(id, status, team_id, scheduled_date, delivery_teams(vehicle_id, driver_id, delivery_vehicles(vehicle_plate), driver:users!delivery_teams_driver_id_fkey(name)))");
       return res.json({ delivery_orders: d2 || [] });
     }
     res.json({ delivery_orders: data || [] });
