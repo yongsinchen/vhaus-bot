@@ -71,6 +71,8 @@ const seed = {
   const pays = r.body.payments || [];
   assert(`E. Finance: all ${N} payments (was the newest 500)`, pays.filter(p => String(p.id || "").startsWith("p-")).length === N, `${r.status} got ${pays.filter(p => String(p.id || "").startsWith("p-")).length}`);
   assert(`   …and all ${N} deposits (was cut at 1,000)`, pays.filter(p => p.source_type === "SO_DEPOSIT").length === N, `got ${pays.filter(p => p.source_type === "SO_DEPOSIT").length}`);
+  r = await get("/payments?limit=1000000&include_deposits=1");
+  assert("   the Finance page's limit=1000000 also means every payment", (r.body.payments || []).filter(p => String(p.id || "").startsWith("p-")).length === N);
   r = await get("/payments?limit=100");
   assert("   a normal capped list still honours its limit", (r.body.payments || []).length === 100);
 

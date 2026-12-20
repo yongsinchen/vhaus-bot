@@ -6707,7 +6707,10 @@ app.get("/payments", requireAuth, async (req, res) => {
     // limit=all (Finance page): EVERY payment, page by page — its totals for a
     // date range are added up from these rows, so a newest-500 window (and the
     // 1,000-row cap per request) made older ranges come out short.
-    const all = String(limit) === "all";
+    // "all", or any limit of 100,000+ (what the Finance page sends — an older
+    // backend reads that as a plain large limit, so the page works across a
+    // deploy in either order).
+    const all = String(limit) === "all" || Number(limit) >= 100000;
     // Join the customer (direct FK, else via the linked order) so each
     // collected payment carries who paid + which SO — the Finance detail view
     // shows the customer name and can pull their outstanding orders.
