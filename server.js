@@ -22,6 +22,7 @@ const SELECTS = require("./lib/selects");
 const commissionLib = require("./lib/commission");
 const scheduleTeamDate = require("./lib/schedule-team-date");
 const commissionLifecycle = require("./lib/commission-lifecycle");
+const { fetchAll } = require("./lib/fetch-all");
 const salesOrderAutoConfirm = require("./lib/sales-order-auto-confirm");
 const { buildPayoutReportRow, OVERRIDE_ROLES: PAYOUT_REPORT_OVERRIDE_ROLES } = require("./lib/commission-payout-report");
 const { createPaymentAllocationService } = require("./lib/payment-allocation");
@@ -4244,10 +4245,12 @@ app.get("/dashboard/bootstrap", requireAuth, async (req, res) => {
     // Only requests that still need a decision: an open request whose own
     // DO / Service can no longer change date is not counted (lib/date-request-staleness.js).
     const deliveryReqPromise = isDateApprover(req) ? (async () => {
-      let q = supabase.from("delivery_date_requests").select("id, company_id, status, delivery_order_id, order_id")
-        .in("status", ["pending", "needs_reschedule"]).limit(2000);
-      if (cid) q = q.eq("company_id", cid);
-      const { data: open } = await q;
+      const { data: open } = await fetchAll(() => {
+        let q = supabase.from("delivery_date_requests").select("id, company_id, status, delivery_order_id, order_id")
+          .in("status", ["pending", "needs_reschedule"]);
+        if (cid) q = q.eq("company_id", cid);
+        return q;
+      });
       const stale = await dateRequestStaleness.staleReasons({ supabase, requests: open || [] });
       return (open || []).filter(r => !stale.has(r.id)).length;
     })() : Promise.resolve(0);
@@ -5647,9 +5650,9 @@ app.post("/delivery-links/auto-link-sweep", requireAuth, async (req, res) => {
     }
     const dryRun = req.body?.dry_run !== false;
     const fromDate = /^\d{4}-\d{2}-\d{2}$/.test(req.body?.from_date || "") ? req.body.from_date : malaysiaDate.malaysiaDateOf();
-    const { data: stops, error } = await supabase.from("delivery_schedules").select("order_id, scheduled_date, status")
+    const { data: stops, error } = await fetchAll(() => supabase.from("delivery_schedules").select("order_id, scheduled_date, status")
       .eq("company_id", cid).gte("scheduled_date", fromDate).not("status", "in", "(delivered,failed,cancelled)").not("order_id", "is", null)
-      .order("scheduled_date").limit(2000);
+      .order("scheduled_date"));
     if (error) throw error;
     const seen = new Set(), groups = [];
     for (const st of stops || []) {
@@ -5820,10 +5823,10 @@ app.get("/delivery-date-requests/linkable", requireAuth, async (req, res) => {
     if (!phone) return res.json({ phone: null, orders: [] });
     // Phones are stored formatted, so match in JS on the canonical form over
     // the company's open SOs (bounded, light columns).
-    const { data: open } = await supabase.from("sales_orders")
+    const { data: open } = await fetchAll(() => supabase.from("sales_orders")
       .select("id, order_number, customer_name, customer_contact, salesman_name, status, delivery_date")
       .eq("company_id", cid).not("status", "in", `(${LINK_EXCLUDED_SO_STATUSES.join(",")})`)
-      .neq("order_number", soNumber).order("created_at", { ascending: false }).limit(3000);
+      .neq("order_number", soNumber).order("created_at", { ascending: false }));
     const matches = (open || []).filter(o => sharePhone(o.customer_contact, mainContact) && soVisibleToRequester(req, o));
     if (matches.length === 0) return res.json({ phone, orders: [] });
     const ids = matches.map(o => o.id);
@@ -5859,11 +5862,10 @@ app.get("/delivery-links", requireAuth, async (req, res) => {
     const cid = getActiveCompanyId(req);
     if (!cid) return res.json({ groups: [] });
     const since = new Date(Date.now() - 14 * 86400000).toISOString().slice(0, 10);
-    const { data, error } = await supabase.from("delivery_date_requests")
+    const { data, error } = await fetchAll(() => supabase.from("delivery_date_requests")
       .select("link_group_id, status, requested_date, so_number, customer_name, order_id, sales_order_id, delivery_order_id")
       .eq("company_id", cid).not("link_group_id", "is", null)
-      .in("status", ["pending", "needs_reschedule", "approved"]).gte("requested_date", since)
-      .limit(2000);
+      .in("status", ["pending", "needs_reschedule", "approved"]).gte("requested_date", since));
     if (error) return res.json({ groups: [] });
     const byGroup = new Map();
     for (const r of (data || [])) {
@@ -5884,14 +5886,18 @@ app.get("/delivery-date-requests", requireAuth, async (req, res) => {
     // second round-trip per row.
     // Link-only Deliver Together membership rows (requested_via 'auto_link') are
     // technical, not requests anyone made or approved — never listed as cards.
-    let q = supabase.from("delivery_date_requests")
-      .select("*, delivery_orders!delivery_order_id(do_number, status, delivery_date, superseded_at)")
-      .neq("requested_via", AUTO_LINK_VIA)
-      .order("created_at", { ascending: false }).limit(500);
-    if (cid) q = q.eq("company_id", cid);
-    if (!isDateApprover(req)) q = q.eq("requested_by", req.user.id);
-    if (status) q = q.eq("status", status);
-    const { data, error } = await q;
+    // EVERY request, page by page — it used to be the newest 500 ("All 500"),
+    // so older ones, pending included, dropped off the page and its counts.
+    const { data, error } = await fetchAll(() => {
+      let q = supabase.from("delivery_date_requests")
+        .select("*, delivery_orders!delivery_order_id(do_number, status, delivery_date, superseded_at)")
+        .neq("requested_via", AUTO_LINK_VIA)
+        .order("created_at", { ascending: false });
+      if (cid) q = q.eq("company_id", cid);
+      if (!isDateApprover(req)) q = q.eq("requested_by", req.user.id);
+      if (status) q = q.eq("status", status);
+      return q;
+    });
     if (error) throw error;
     // Flag which requests' orders already have a Delivery Order, so the approver
     // can tell "approved" (date agreed) from "approved but no DO created yet".
@@ -6698,16 +6704,23 @@ app.get("/payments", requireAuth, async (req, res) => {
       if (!soSearch.paymentIds.length && !soSearch.salesOrders.length) return res.json({ payments: [], so_search: { query: soQuery, sales_orders: [] } });
     }
     let payments = [];
+    // limit=all (Finance page): EVERY payment, page by page — its totals for a
+    // date range are added up from these rows, so a newest-500 window (and the
+    // 1,000-row cap per request) made older ranges come out short.
+    const all = String(limit) === "all";
     // Join the customer (direct FK, else via the linked order) so each
     // collected payment carries who paid + which SO — the Finance detail view
     // shows the customer name and can pull their outstanding orders.
-    let q = supabase.from("payments").select("*, payment_allocations(order_id, amount), customers(id, name), orders(id, so_number, customer_name, customer_id)").order("paid_at", { ascending: false }).limit(Number(limit));
-    if (cid) q = q.eq("company_id", cid);
-    if (customer_id) q = q.eq("customer_id", customer_id);
-    if (order_id) q = q.eq("order_id", order_id);
-    if (approval_status) q = q.eq("approval_status", approval_status);
-    if (soSearch) q = soSearch.paymentIds.length ? q.in("id", soSearch.paymentIds.slice(0, 500)) : q.eq("id", "00000000-0000-0000-0000-000000000000");
-    const { data, error } = await q;
+    const buildPay = () => {
+      let q = supabase.from("payments").select("*, payment_allocations(order_id, amount), customers(id, name), orders(id, so_number, customer_name, customer_id)").order("paid_at", { ascending: false });
+      if (cid) q = q.eq("company_id", cid);
+      if (customer_id) q = q.eq("customer_id", customer_id);
+      if (order_id) q = q.eq("order_id", order_id);
+      if (approval_status) q = q.eq("approval_status", approval_status);
+      if (soSearch) q = soSearch.paymentIds.length ? q.in("id", soSearch.paymentIds.slice(0, 500)) : q.eq("id", "00000000-0000-0000-0000-000000000000");
+      return q;
+    };
+    const { data, error } = all ? await fetchAll(buildPay) : await buildPay().limit(Number(limit) || 100);
     const normalize = (rows) => (rows || []).map(p => ({
       ...p,
       customer_name: p.customers?.name || p.orders?.customer_name || p.customer_name || null,
@@ -6715,7 +6728,7 @@ app.get("/payments", requireAuth, async (req, res) => {
       so_number: p.orders?.so_number || p.so_number || null,
     }));
     if (error) {
-      let q2 = supabase.from("payments").select("*").order("paid_at", { ascending: false }).limit(Number(limit));
+      let q2 = supabase.from("payments").select("*").order("paid_at", { ascending: false }).limit(all ? 1000 : (Number(limit) || 100));
       if (cid) q2 = q2.eq("company_id", cid);
       if (customer_id) q2 = q2.eq("customer_id", customer_id);
       if (order_id) q2 = q2.eq("order_id", order_id);
@@ -6734,11 +6747,15 @@ app.get("/payments", requireAuth, async (req, res) => {
     // deletable here. Company-wide only (deposits have no customer/order FK to
     // filter on), so skip when a specific order/customer is requested.
     if (include_deposits && cid && !order_id && !customer_id) {
-      let soQ = supabase.from("sales_orders")
-        .select("id, order_number, customer_name, status, created_by, salesman_name, initial_deposit, deposit, payment_method, payment_proofs, created_at, deposit_or_number")
-        .eq("company_id", cid).order("created_at", { ascending: false }).limit(2000);
-      if (soSearch) soQ = soSearch.salesOrders.length ? soQ.in("id", soSearch.salesOrders.map(o => o.id)) : soQ.eq("id", "00000000-0000-0000-0000-000000000000");
-      const { data: sos } = await soQ;
+      const buildSo = () => {
+        let soQ = supabase.from("sales_orders")
+          .select("id, order_number, customer_name, status, created_by, salesman_name, initial_deposit, deposit, payment_method, payment_proofs, created_at, deposit_or_number")
+          .eq("company_id", cid).order("created_at", { ascending: false });
+        if (soSearch) soQ = soSearch.salesOrders.length ? soQ.in("id", soSearch.salesOrders.map(o => o.id)) : soQ.eq("id", "00000000-0000-0000-0000-000000000000");
+        return soQ;
+      };
+      // Every sales order's deposit, page by page (a .limit(2000) was really 1,000).
+      const { data: sos } = await fetchAll(buildSo);
       const depNames = await userNamesById((sos || []).map(s => s.created_by));
       // Map each SO number → its legacy order's customer_id, so a deposit can
       // link to the customer (sales_orders has no customer_id of its own).
@@ -9005,15 +9022,20 @@ app.get("/aging-report", requireAuth, async (req, res) => {
   try {
     const cid = getActiveCompanyId(req);
     if (!cid) return res.status(400).json({ error: "company_id required" });
-    let ordQ = supabase.from("orders").select("id, so_number, customer_name, contact, order_amount, balance, status, created_at, delivery_date, customer_id, salesman")
-      .eq("company_id", cid).gt("balance", 0)
-      .or("type.is.null,type.neq.Service")
-      .not("status", "in", '("Cancelled")');
-    // Salesman: only their orders
-    if (req.user.role === "salesman" && req.user.salesman_name) {
-      ordQ = ordQ.ilike("salesman", `%${req.user.salesman_name}%`);
-    }
-    let { data: orders } = await ordQ;
+    const buildOrd = () => {
+      let ordQ = supabase.from("orders").select("id, so_number, customer_name, contact, order_amount, balance, status, created_at, delivery_date, customer_id, salesman")
+        .eq("company_id", cid).gt("balance", 0)
+        .or("type.is.null,type.neq.Service")
+        .not("status", "in", '("Cancelled")');
+      // Salesman: only their orders
+      if (req.user.role === "salesman" && req.user.salesman_name) {
+        ordQ = ordQ.ilike("salesman", `%${req.user.salesman_name}%`);
+      }
+      return ordQ;
+    };
+    // EVERY owing order, page by page — with no paging the list (and the
+    // bucket totals) stopped at 1,000 orders without a word (lib/fetch-all.js).
+    let { data: orders } = await fetchAll(buildOrd);
     // Exact salesman filter for shared orders
     if (req.user.role === "salesman" && req.user.salesman_name) {
       const name = req.user.salesman_name.toLowerCase().trim();
@@ -14561,7 +14583,7 @@ app.get("/products", requireAuth, async (req, res) => {
       // price/cost fields are fetched so composeProductView can use them as
       // last-resort fallback (when company row has no price at all).
       .select("id, code, name, description, color, size, unit_cost, unit_price, price_override, cost_override, is_standard, is_customizable, is_clearance, reorder_point, packages_per_unit, is_active, review_status, created_at, supplier_id, category_id, organization_product_id, suppliers(id,name,organization_supplier_id), product_categories(id,name), organization_category_id, organization_categories(id,name), organization_products(id, code, name, brand, dimensions, specification, description, image_url, barcode, unit_cost, unit_price, is_customizable, version)", { count: "exact" })
-      .order("name")
+      .order("name").order("id") // id: stable paging when two products share a name
       .range((page - 1) * limit, page * limit - 1);
     if (cid) query = query.eq("company_id", cid);
     // Token search: every whitespace-separated token must match code, name,
@@ -16246,12 +16268,12 @@ app.get("/upcoming-deliveries", requireAuth, async (req, res) => {
     const soCols = "id, order_number, customer_name, salesman_name, status, subtotal, discount, deposit, gst_amount, gst_waived, delivery_date, delivery_time_slot, delivery_type";
 
     const [{ data: windowDos, error: doErr }, { data: windowSos, error: soErr }] = await Promise.all([
-      supabase.from("delivery_orders").select("id, do_number, status, delivery_date, sales_order_id")
+      fetchAll(() => supabase.from("delivery_orders").select("id, do_number, status, delivery_date, sales_order_id")
         .eq("company_id", cid).in("status", ACTIVE_DO).is("superseded_at", null)
-        .gte("delivery_date", from).lte("delivery_date", to).limit(1000),
-      supabase.from("sales_orders").select(soCols)
+        .gte("delivery_date", from).lte("delivery_date", to)),
+      fetchAll(() => supabase.from("sales_orders").select(soCols)
         .eq("company_id", cid).not("status", "in", `(${SKIP_SO.join(",")})`)
-        .gte("delivery_date", from).lte("delivery_date", to).limit(1000),
+        .gte("delivery_date", from).lte("delivery_date", to)),
     ]);
     if (doErr) throw doErr;
     if (soErr) throw soErr;
