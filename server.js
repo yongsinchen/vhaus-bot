@@ -16825,7 +16825,12 @@ app.put("/sales-orders/:id", requireAuth, async (req, res) => {
     // vhaus-delivery/src/App.js) submitting here while a DO exists would
     // have every line misread as "new" by the lineage logic below,
     // silently orphaning the DO's item references. Reject up front instead.
-    if (anyDoExists && Array.isArray(items) && items.length > 0
+    // Only a DO that still references its lines counts: a CANCELLED or
+    // SUPERSEDED DO has nothing left to orphan (removing a line just clears its
+    // link — ON DELETE SET NULL), so it must not block re-entering the items
+    // after the DO was cancelled. Active and completed DOs still block.
+    const liveDoExists = anyDoRows.some(d => d.status !== "cancelled" && !d.superseded_at);
+    if (liveDoExists && Array.isArray(items) && items.length > 0
         && items.every(it => it.id == null)
         && (existing.sales_order_items || []).length > 0) {
       return res.status(400).json({ error: "This order must be edited via the standard order screen while a Delivery Order exists" });
