@@ -22,7 +22,7 @@ const SELECTS = require("./lib/selects");
 const commissionLib = require("./lib/commission");
 const scheduleTeamDate = require("./lib/schedule-team-date");
 const commissionLifecycle = require("./lib/commission-lifecycle");
-const { fetchAll } = require("./lib/fetch-all");
+const { fetchAll, fetchAllIn } = require("./lib/fetch-all");
 const salesOrderAutoConfirm = require("./lib/sales-order-auto-confirm");
 const { buildPayoutReportRow, OVERRIDE_ROLES: PAYOUT_REPORT_OVERRIDE_ROLES } = require("./lib/commission-payout-report");
 const { createPaymentAllocationService } = require("./lib/payment-allocation");
@@ -5905,10 +5905,15 @@ app.get("/delivery-date-requests", requireAuth, async (req, res) => {
     let withDo = new Set();
     const soDate = new Map(); // sales_order_id -> current delivery_date on the order
     if (soIds.length) {
-      const [{ data: dos }, { data: sos }] = await Promise.all([
-        supabase.from("delivery_orders").select("sales_order_id").in("sales_order_id", soIds).neq("status", "cancelled").is("superseded_at", null),
-        supabase.from("sales_orders").select("id, delivery_date").in("id", soIds),
+      // Chunked + paged: one .in() with every SO id put hundreds of ids in a
+      // single URL, which was refused — the error was ignored, so EVERY
+      // approved request looked like "Awaiting DO".
+      const [{ data: dos, error: doErr }, { data: sos, error: soErr }] = await Promise.all([
+        fetchAllIn(ids => supabase.from("delivery_orders").select("id, sales_order_id").in("sales_order_id", ids).neq("status", "cancelled").is("superseded_at", null), soIds),
+        fetchAllIn(ids => supabase.from("sales_orders").select("id, delivery_date").in("id", ids), soIds),
       ]);
+      if (doErr) throw doErr;
+      if (soErr) throw soErr;
       withDo = new Set((dos || []).map(d => d.sales_order_id));
       for (const s of (sos || [])) soDate.set(s.id, s.delivery_date || null);
     }
@@ -5918,7 +5923,8 @@ app.get("/delivery-date-requests", requireAuth, async (req, res) => {
     const legacyType = new Map();
     const legacySoNumber = new Map();
     if (legacyOrderIds.length) {
-      const { data: ords } = await supabase.from("orders").select("id, delivery_date, type, so_number").in("id", legacyOrderIds);
+      const { data: ords, error: ordErr } = await fetchAllIn(ids => supabase.from("orders").select("id, delivery_date, type, so_number").in("id", ids), legacyOrderIds);
+      if (ordErr) throw ordErr;
       for (const o of (ords || [])) { legacyDate.set(o.id, o.delivery_date || null); legacyType.set(o.id, o.type || null); legacySoNumber.set(o.id, o.so_number || null); }
     }
     // Service orders never go through the sales_order_id -> delivery_orders
@@ -5932,7 +5938,8 @@ app.get("/delivery-date-requests", requireAuth, async (req, res) => {
     const serviceLegacyIds = legacyOrderIds.filter(id => legacyType.get(id) === "Service");
     const serviceStatus = new Map();
     if (serviceLegacyIds.length) {
-      const { data: svcs } = await supabase.from("services").select("legacy_order_id, status").in("legacy_order_id", serviceLegacyIds);
+      const { data: svcs, error: svcErr } = await fetchAllIn(ids => supabase.from("services").select("id, legacy_order_id, status").in("legacy_order_id", ids), serviceLegacyIds);
+      if (svcErr) throw svcErr;
       for (const s of (svcs || [])) serviceStatus.set(s.legacy_order_id, s.status || null);
     }
     // A Service date change (requested_via "service_case") is stored with

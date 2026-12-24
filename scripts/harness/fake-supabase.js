@@ -126,7 +126,7 @@ class Query {
   gte(c, v) { this.f.push(r => this.val(r, c) != null && cmp(this.val(r, c), v) >= 0); return this; }
   lt(c, v) { this.f.push(r => this.val(r, c) != null && cmp(this.val(r, c), v) < 0); return this; }
   lte(c, v) { this.f.push(r => this.val(r, c) != null && cmp(this.val(r, c), v) <= 0); return this; }
-  in(c, arr) { const a = arr || []; this.f.push(r => a.some(x => looseEq(this.val(r, c), x))); return this; }
+  in(c, arr) { const a = arr || []; if (this.db.maxInList != null && a.length > this.db.maxInList) this.inTooLong = true; this.f.push(r => a.some(x => looseEq(this.val(r, c), x))); return this; }
   is(c, v) { this.f.push(r => (v === null ? norm(this.val(r, c)) === null : this.val(r, c) === v)); return this; }
   ilike(c, p) { const re = likeRe(p); this.f.push(r => this.val(r, c) != null && re.test(String(this.val(r, c)))); return this; }
   like(c, p) { return this.ilike(c, p); }
@@ -192,6 +192,8 @@ class Query {
         out = match(); db.t[this.table] = rows.filter(r => !out.includes(r));
         if (!this.returning) return this.finish([], null);
       } else {
+        // PostgREST behind the gateway: an .in() list too long for the URL is refused (opt-in, see createFakeSupabase).
+        if (this.inTooLong) return { data: null, error: { message: "414 Request-URI Too Large" }, count: null };
         out = match();
         for (const it of parseSelect(this.sel)) if (it.rel && it.inner) { const spec = db.rel(this.table, it.rel, it.hint); out = out.filter(r => db.table(spec.table).some(x => looseEq(x[spec.foreign], r[spec.local]))); }
         count = out.length;
@@ -214,8 +216,10 @@ class Query {
 }
 
 // maxRows: mimic the production PostgREST max-rows cap (Supabase default 1000) — off unless given.
-function createFakeSupabase(db, { authUsers = {}, maxRows = null } = {}) {
+// maxInList: refuse a select whose .in() list has more values than this (URL too long) — off unless given.
+function createFakeSupabase(db, { authUsers = {}, maxRows = null, maxInList = null } = {}) {
   db.maxRows = maxRows;
+  db.maxInList = maxInList;
   return {
     from: t => new Query(db, t),
     rpc: (name, args) => {
